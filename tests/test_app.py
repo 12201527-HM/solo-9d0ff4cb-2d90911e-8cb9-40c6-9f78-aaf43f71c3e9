@@ -1,8 +1,10 @@
 """Functional tests (TestClient): flow, resume, idempotency, conflict,
-finalize verification, disk-failure injection, and restart recovery."""
+finalize verification, disk-failure injection, interleavings, and restart
+recovery."""
 import hashlib
 import random
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import storage as storage_mod  # noqa: E402
+from app.db import connect  # noqa: E402
 from app.main import CHUNK_SIZE, create_app  # noqa: E402
 
 
@@ -245,3 +248,178 @@ def test_index_page_served(tmp_path):
     c = make_client(tmp_path)
     r = c.get("/")
     assert r.status_code == 200 and "断点续传" in r.text
+
+
+# ---------------------------------------------------------------------------
+# Interleaving: finalize racing an in-flight chunk commit.
+# ---------------------------------------------------------------------------
+
+def test_finalize_waits_for_inflight_chunk_and_publishes(tmp_path, monkeypatch):
+    """finalize must not report a chunk missing while its upload is committing.
+
+    Reproduces the original incident: finalize sees a DB row without the file
+    yet, reports the chunk missing; the upload then returns 200 while the
+    browser still shows the chunk missing. With the per-chunk lock, finalize
+    cannot observe a half-committed chunk.
+    """
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+    put(c, tid, 0, chunks_of(DATA)[0])
+    put(c, tid, 1, chunks_of(DATA)[1])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_replace = storage_mod.replace
+
+    def blocking_replace(src, dst):
+        if str(dst).endswith(f"{tid}/00000002.part"):
+            entered.set()
+            assert release.wait(timeout=10)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(storage_mod, "replace", blocking_replace)
+
+    result = {}
+
+    def upload():
+        result["put"] = put(c, tid, 2, chunks_of(DATA)[2])
+
+    def finalize():
+        result["fin"] = c.post(f"/api/tasks/{tid}/finalize")
+
+    up = threading.Thread(target=upload)
+    up.start()
+    assert entered.wait(timeout=10), "upload never reached the commit point"
+
+    fin = threading.Thread(target=finalize)
+    fin.start()
+    try:
+        # Give finalize a moment: it must block on chunk 2's lock, not
+        # report the chunk missing while its upload is still committing.
+        fin.join(timeout=0.5)
+        assert fin.is_alive(), (
+            "finalize returned while chunk 2 was still committing: "
+            f"{result.get('fin') and result['fin'].text}"
+        )
+    finally:
+        release.set()
+        up.join(timeout=15)
+        fin.join(timeout=15)
+
+    assert result["put"].status_code == 200
+    assert result["fin"].status_code == 200, result["fin"].text
+    assert result["fin"].json()["state"] == "published"
+    assert c.get(f"/api/tasks/{tid}/download").content == DATA
+
+
+def test_crashed_chunk_row_without_file_can_be_reuploaded(tmp_path):
+    """Process died after the DB row was written but before the file landed.
+
+    The task must stay uploading, report exactly that chunk missing, accept a
+    re-upload and then publish -- not fail, and not keep claiming the chunk.
+    """
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+    upload_all(c, tid, DATA)
+
+    # Simulate the crash window: recorded row, file removed.
+    path = tmp_path / "data" / "chunks" / tid / "00000001.part"
+    path.unlink()
+    assert c.get(f"/api/tasks/{tid}").json()["received_chunks"] == [0, 2]
+
+    r = c.post(f"/api/tasks/{tid}/finalize")
+    assert r.status_code == 409
+    assert r.json()["missing_chunks"] == [1]
+    assert c.get(f"/api/tasks/{tid}").json()["state"] == "uploading"
+
+    assert put(c, tid, 1, chunks_of(DATA)[1]).status_code == 200
+    st = c.get(f"/api/tasks/{tid}").json()
+    assert st["received_chunks"] == [0, 1, 2] and st["missing_chunks"] == []
+    assert c.post(f"/api/tasks/{tid}/finalize").json()["state"] == "published"
+    assert c.get(f"/api/tasks/{tid}/download").content == DATA
+
+
+def test_corrupted_chunk_file_reported_missing_and_reuploaded(tmp_path):
+    """A chunk file damaged on disk is invalidated and can be re-uploaded."""
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+    upload_all(c, tid, DATA)
+
+    path = tmp_path / "data" / "chunks" / tid / "00000002.part"
+    data = bytearray(path.read_bytes())
+    data[0] ^= 0xFF
+    path.write_bytes(bytes(data))
+
+    r = c.post(f"/api/tasks/{tid}/finalize")
+    assert r.status_code == 409
+    assert r.json()["missing_chunks"] == [2]
+    assert not path.exists()  # corrupt bytes discarded
+    assert c.get(f"/api/tasks/{tid}").json()["received_chunks"] == [0, 1]
+
+    assert put(c, tid, 2, chunks_of(DATA)[2]).status_code == 200
+    assert c.post(f"/api/tasks/{tid}/finalize").json()["state"] == "published"
+    assert c.get(f"/api/tasks/{tid}/download").content == DATA
+
+
+def test_conflicting_retransmit_after_crash_keeps_original(tmp_path):
+    """After the crash window, retrying the identical chunk heals it; a
+    different-content retry is rejected and the recorded chunk is kept."""
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+    put(c, tid, 0, chunks_of(DATA)[0])
+
+    path = tmp_path / "data" / "chunks" / tid / "00000000.part"
+    path.unlink()  # crash window, chunk 0 only
+
+    evil = bytearray(chunks_of(DATA)[0])
+    evil[0] ^= 0xFF
+    assert put(c, tid, 0, bytes(evil)).status_code == 409
+    assert not path.exists()  # rejected upload wrote nothing
+
+    assert put(c, tid, 0, chunks_of(DATA)[0]).status_code == 200
+    assert path.read_bytes() == chunks_of(DATA)[0]
+    st = c.get(f"/api/tasks/{tid}").json()
+    assert st["received_chunks"] == [0]
+
+    # And the retried upload leaves the task publishable with the right bytes.
+    put(c, tid, 1, chunks_of(DATA)[1])
+    put(c, tid, 2, chunks_of(DATA)[2])
+    assert c.post(f"/api/tasks/{tid}/finalize").json()["state"] == "published"
+    assert c.get(f"/api/tasks/{tid}/download").content == DATA
+
+
+def test_finalize_failure_does_not_publish_or_lose_chunks(tmp_path, monkeypatch):
+    """Disk failure during finalize's publish rename: retry succeeds, chunks
+    stay received, no partial product appears."""
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+    upload_all(c, tid, DATA)
+
+    real_replace = storage_mod.replace
+
+    def fail_publish(src, dst):
+        if "published" in str(dst):
+            raise OSError("disk full")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(storage_mod, "replace", fail_publish)
+    r = c.post(f"/api/tasks/{tid}/finalize")
+    assert r.status_code == 500
+    assert c.get(f"/api/tasks/{tid}").json()["received_chunks"] == [0, 1, 2]
+    assert not (tmp_path / "data" / "published" / tid).exists()
+
+    monkeypatch.undo()
+    assert c.post(f"/api/tasks/{tid}/finalize").json()["state"] == "published"
+    assert c.get(f"/api/tasks/{tid}/download").content == DATA
+
+
+def test_published_survives_future_uploads_attempts_and_finalize(tmp_path):
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+    upload_all(c, tid, DATA)
+    assert c.post(f"/api/tasks/{tid}/finalize").json()["state"] == "published"
+
+    # Any later finalize is a no-op, never a second product.
+    assert c.post(f"/api/tasks/{tid}/finalize").json()["state"] == "published"
+    published = list((tmp_path / "data" / "published").iterdir())
+    assert len(published) == 1 and published[0].read_bytes() == DATA

@@ -9,15 +9,35 @@ Durability / crash-safety rules implemented here:
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
 def replace(src: str, dst: str) -> None:
     """Atomic rename. Monkeypatched by tests to simulate disk failure."""
     os.replace(src, dst)
+
+
+@contextmanager
+def exclusive_lock(path):
+    """Cross-process advisory exclusive lock (flock).
+
+    A separate open() per call means two threads in the same process also
+    serialize, which is what the upload/finalize critical sections need.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        f.close()
 
 
 def fsync_dir(path) -> None:
@@ -72,6 +92,9 @@ class Storage:
 
     def lock_path(self, task_id: str) -> Path:
         return self.locks_dir / f"{task_id}.lock"
+
+    def chunk_lock_path(self, task_id: str, index: int) -> Path:
+        return self.locks_dir / f"{task_id}.{index:08d}.chunk.lock"
 
     def cleanup_stale_tmp(self, max_age_sec: float = 3600.0) -> None:
         """Remove orphaned temp files older than *max_age_sec*.

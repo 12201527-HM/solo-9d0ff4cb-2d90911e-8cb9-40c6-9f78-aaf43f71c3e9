@@ -200,3 +200,150 @@ def test_concurrent_duplicate_same_chunk_across_processes(tmp_path):
     finally:
         s1.stop()
         s2.stop()
+
+
+def test_cross_process_finalize_never_loses_acknowledged_chunks(tmp_path):
+    """finalize on one process while the other commits chunks.
+
+    Any chunk PUT that returned 200 must be part of the resumable progress:
+    after all uploads finish, status must show every chunk and finalize must
+    publish. This is the cross-process version of the incident (finalize
+    reports missing -> upload returns 200 -> page still shows missing).
+    """
+    data_dir = tmp_path / "data"
+    s1, s2 = Server(data_dir, tmp_path), Server(data_dir, tmp_path)
+    try:
+        s1.wait_ready()
+        s2.wait_ready()
+        data = random.Random(21).randbytes(8 * CHUNK + 17)  # 9 chunks
+        chunks = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)]
+        with httpx.Client(timeout=60) as client:
+            tid = create_task(client, s1.base, data)
+            stop = False
+            finalize_results = []
+
+            def hammer_finalize():
+                n = 0
+                while not stop:
+                    base = s1.base if n % 2 == 0 else s2.base
+                    r = client.post(f"{base}/api/tasks/{tid}/finalize")
+                    finalize_results.append(r)
+                    assert r.status_code in (200, 409), r.text
+                    n += 1
+
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(hammer_finalize)
+                try:
+                    # Upload each chunk from alternating processes while
+                    # finalize keeps racing them.
+                    for i, c in enumerate(chunks):
+                        base = s2.base if i % 2 == 0 else s1.base
+                        r = put_chunk(client, base, tid, i, c)
+                        assert r.status_code == 200, (i, r.text)
+                finally:
+                    stop = True
+                    fut.result()
+
+            for base in (s1.base, s2.base):
+                st = client.get(f"{base}/api/tasks/{tid}").json()
+                assert st["received_count"] == len(chunks)
+                assert st["missing_chunks"] == []
+
+            r = client.post(f"{s2.base}/api/tasks/{tid}/finalize")
+            assert r.status_code == 200 and r.json()["state"] == "published"
+            dl = client.get(f"{s1.base}/api/tasks/{tid}/download")
+            assert dl.status_code == 200 and dl.content == data
+    finally:
+        s1.stop()
+        s2.stop()
+
+
+def test_cross_process_lost_chunk_file_reported_and_reuploaded(tmp_path):
+    """A chunk file lost on disk (crash/external damage) is reported missing
+    by the other process, can be re-uploaded, and finalize then publishes."""
+    data_dir = tmp_path / "data"
+    s1, s2 = Server(data_dir, tmp_path), Server(data_dir, tmp_path)
+    try:
+        s1.wait_ready()
+        s2.wait_ready()
+        data = random.Random(31).randbytes(4 * CHUNK + 3)  # 5 chunks
+        chunks = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)]
+        with httpx.Client(timeout=30) as client:
+            tid = create_task(client, s1.base, data)
+            for i, c in enumerate(chunks):
+                assert put_chunk(client, s1.base, tid, i, c).status_code == 200
+
+            # Lose chunk 3's bytes while both processes keep running.
+            (data_dir / "chunks" / tid / "00000003.part").unlink()
+
+            st = client.get(f"{s2.base}/api/tasks/{tid}").json()
+            assert st["missing_chunks"] == [3]
+            assert st["received_chunks"] == [0, 1, 2, 4]
+
+            r = client.post(f"{s1.base}/api/tasks/{tid}/finalize")
+            assert r.status_code == 409
+            assert r.json()["missing_chunks"] == [3]
+
+            # Different content is rejected and does not create a chunk.
+            evil = bytearray(chunks[3])
+            evil[0] ^= 0xFF
+            assert put_chunk(client, s2.base, tid, 3, bytes(evil)).status_code == 409
+            assert not (data_dir / "chunks" / tid / "00000003.part").exists()
+
+            assert put_chunk(client, s2.base, tid, 3, chunks[3]).status_code == 200
+            r = client.post(f"{s2.base}/api/tasks/{tid}/finalize")
+            assert r.status_code == 200 and r.json()["state"] == "published"
+            dl = client.get(f"{s1.base}/api/tasks/{tid}/download")
+            assert dl.status_code == 200 and dl.content == data
+    finally:
+        s1.stop()
+        s2.stop()
+
+
+def test_kill_during_finalize_then_retry_publishes_verified_package(tmp_path):
+    """kill -9 while finalize assembles the package: no partial product is
+    downloadable; after restart finalize either reports already published or
+    succeeds, and the download always matches the declared sha256."""
+    data_dir = tmp_path / "data"
+    data = random.Random(41).randbytes(24 * CHUNK + 5)  # 25 chunks, ~24 MiB
+    chunks = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)]
+
+    s1 = Server(data_dir, tmp_path)
+    s1.wait_ready()
+    try:
+        with httpx.Client(timeout=120) as client:
+            tid = create_task(client, s1.base, data)
+            for i, c in enumerate(chunks):
+                assert put_chunk(client, s1.base, tid, i, c).status_code == 200
+            # Start finalize and kill the process while it is assembling.
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(
+                    client.post, f"{s1.base}/api/tasks/{tid}/finalize")
+                time.sleep(0.15)
+                s1.proc.kill()
+                s1.proc.wait()
+                try:
+                    fut.result(timeout=10)
+                except Exception:
+                    pass
+    finally:
+        s1.kill()
+
+    published = data_dir / "published" / tid
+    if published.exists():
+        # If the rename won the race, it must already be the complete file.
+        assert published.read_bytes() == data
+
+    s2 = Server(data_dir, tmp_path)
+    try:
+        s2.wait_ready()
+        with httpx.Client(timeout=120) as client:
+            st = client.get(f"{s2.base}/api/tasks/{tid}").json()
+            # Chunks acknowledged before the kill stay part of the progress.
+            assert st["missing_chunks"] == []
+            r = client.post(f"{s2.base}/api/tasks/{tid}/finalize")
+            assert r.status_code == 200 and r.json()["state"] == "published"
+            assert sha256(client.get(
+                f"{s2.base}/api/tasks/{tid}/download").content) == sha256(data)
+    finally:
+        s2.stop()
